@@ -174,31 +174,61 @@ int AABBTree::build_recursive(const MatrixXd &V, const MatrixXi &F, const Matrix
     if (to - from == 1)
     {
         //TODO create leaf node and retun correct left index
+        const int index = nodes.size();
+        const int triangle = triangles[from];
 
-        return -1;
+        const Vector3d a = V.row(F(triangle, 0));
+        const Vector3d b = V.row(F(triangle, 1));
+        const Vector3d c = V.row(F(triangle, 2));
+
+        Node node;
+        node.bbox = bbox_from_triangle(a, b, c);
+        node.parent = parent;
+        node.left = -1;
+        node.right = -1;
+        node.triangle = triangle;
+
+        nodes.push_back(node);
+        return index;
     }
 
     // TODO sort centroids along the longest dimension
 
     //TODO Use AlignedBox3d to find the box around the current centroids
     AlignedBox3d centroid_box;
+    for (int i = from; i < to; ++i)
+    {
+        const int triangle = triangles[i];
+        const Vector3d centroid = centroids.row(triangle).transpose();
+        centroid_box.extend(centroid);
+    }
 
     // Diagonal of the box
     Vector3d extent = centroid_box.diagonal();
 
     //TODO find the largest dimension
     int longest_dim = 0;
+    extent.maxCoeff(&longest_dim);
 
     std::sort(triangles.begin() + from, triangles.begin() + to, [&](int f1, int f2) {
         //TODO sort the **triangles** along the centroid largest dimension
         // return true if triangle f1 comes before triangle f2
-        return false;
+        const double coordinate1 = centroids(f1, longest_dim);
+        const double coordinate2 = centroids(f2, longest_dim);
+        return coordinate1 < coordinate2;
     });
 
     //TODO Create a new internal node and do a recursive call to build the left and right part of the tree
     //TODO finally return the correct index
-
-    return -1;
+    const int index = nodes.size();
+    nodes.push_back({AlignedBox3d(), parent, -1, -1, -1});
+    const int middle = from + (to - from + 1) / 2;
+    const int left = build_recursive(V, F, centroids, from, middle, index, triangles);
+    const int right = build_recursive(V, F, centroids, middle, to, index, triangles);
+    nodes[index].left = left;
+    nodes[index].right = right;
+    nodes[index].bbox = nodes[left].bbox.merged(nodes[right].bbox);
+    return index;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -210,7 +240,32 @@ double ray_triangle_intersection(const Vector3d &ray_origin, const Vector3d &ray
     // TODO
     // Compute whether the ray intersects the given triangle.
     // If you have done the parallelogram case, this should be very similar to it.
+    const Vector3d edge1 = b - a;
+    const Vector3d edge2 = c - a;
+    const Vector3d cross = ray_direction.cross(edge2);
+    const double determinant = edge1.dot(cross);
 
+    const double edge1_length = edge1.norm();
+    const double edge2_length = edge2.norm();
+    const double direction_length = ray_direction.norm();
+    const double tolerance = 1e-12 * edge1_length * edge2_length * direction_length;
+
+    if (std::abs(determinant) <= tolerance)
+    {
+        return -1;
+    }
+
+    const Vector3d offset = ray_origin - a;
+    const double u = offset.dot(cross) / determinant;
+    const Vector3d q = offset.cross(edge1);
+    const double v = ray_direction.dot(q) / determinant;
+    const double t = edge2.dot(q) / determinant;
+    if (u >= 0 && v >= 0 && u + v <= 1 && t > 0)
+    {
+        p = ray_origin + t * ray_direction;
+        N = edge1.cross(edge2).normalized();
+        return t;
+    }
     return -1;
 }
 
@@ -219,7 +274,29 @@ bool ray_box_intersection(const Vector3d &ray_origin, const Vector3d &ray_direct
     // TODO
     // Compute whether the ray intersects the given box.
     // we are not testing with the real surface here anyway.
-    return false;
+    if (box.isEmpty())
+        return false;
+    double near = 0;
+    double far = std::numeric_limits<double>::infinity();
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (ray_direction[axis] == 0)
+        {
+            if (ray_origin[axis] < box.min()[axis] || ray_origin[axis] > box.max()[axis])
+                return false;
+
+                continue;
+        }
+        double t1 = (box.min()[axis] - ray_origin[axis]) / ray_direction[axis];
+        double t2 = (box.max()[axis] - ray_origin[axis]) / ray_direction[axis];
+        if (t1 > t2)
+            std::swap(t1, t2);
+        near = std::max(near, t1);
+        far = std::min(far, t2);
+        if (near > far)
+            return false;
+    }
+    return true;
 }
 
 //Finds the closest intersecting object returns its index
@@ -232,6 +309,39 @@ bool find_nearest_object(const Vector3d &ray_origin, const Vector3d &ray_directi
     // Method (1): Traverse every triangle and return the closest hit.
     // Method (2): Traverse the BVH tree and test the intersection with a
     // triangles at the leaf nodes that intersects the input ray.
+    double nearest = std::numeric_limits<double>::infinity();
+    std::vector<int> pending;
+    if (bvh.root >= 0)
+        pending.push_back(bvh.root);
+    while (!pending.empty())
+    {
+        const int index = pending.back();
+        pending.pop_back();
+        const AABBTree::Node &node = bvh.nodes[index];
+        if (!ray_box_intersection(ray_origin, ray_direction, node.bbox))
+            continue;
+            
+        if (node.triangle >= 0)
+        {
+            const int triangle = node.triangle;
+            const double t = ray_triangle_intersection(ray_origin, ray_direction,
+                vertices.row(facets(triangle, 0)), vertices.row(facets(triangle, 1)),
+                vertices.row(facets(triangle, 2)), tmp_p, tmp_N);
+            if (t > 0 && t < nearest)
+            {
+                nearest = t;
+                p = tmp_p;
+                N = tmp_N;
+            }
+        }
+        else
+        {
+            pending.push_back(node.right);
+            pending.push_back(node.left);
+        }
+    }
+    if (nearest < std::numeric_limits<double>::infinity())
+        return true;
 
     return false;
 }
@@ -306,8 +416,10 @@ void raytrace_scene()
     // and covers an viewing angle given by 'field_of_view'.
     double aspect_ratio = double(w) / double(h);
     //TODO
-    double image_y = 1;
-    double image_x = 1;
+    // double image_y = 1;
+    // double image_x = 1;
+    double image_y = focal_length * std::tan(field_of_view / 2);
+    double image_x = image_y * aspect_ratio;
 
     // The pixel grid through which we shoot rays is at a distance 'focal_length'
     const Vector3d image_origin(-image_x, image_y, camera_position[2] - focal_length);
